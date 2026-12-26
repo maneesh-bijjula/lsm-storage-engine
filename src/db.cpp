@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <queue>
 #include <sstream>
 #include <stdexcept>
