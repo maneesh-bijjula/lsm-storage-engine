@@ -16,23 +16,26 @@ jobs:
         include:
           - os: ubuntu-latest
             build_type: Release
-            sanitizers: "OFF"
+            flags: ""
           - os: ubuntu-latest
             build_type: Debug-ASan-UBSan
-            sanitizers: "ON"
+            flags: "-DLSM_ENABLE_SANITIZERS=ON"
+          - os: ubuntu-latest
+            build_type: Debug-TSan
+            flags: "-DLSM_ENABLE_TSAN=ON"
           - os: macos-latest
             build_type: Release
-            sanitizers: "OFF"
+            flags: ""
     steps:
       - uses: actions/checkout@v4
       - name: Configure
         run: >
           cmake -S . -B build
           -DCMAKE_BUILD_TYPE=${{ matrix.build_type == 'Release' && 'Release' || 'Debug' }}
-          -DLSM_ENABLE_SANITIZERS=${{ matrix.sanitizers }}
+          ${{ matrix.flags }}
       - name: Build
         run: cmake --build build --parallel
-      - name: Run CTest
+      - name: Run CTest (unit + SIGKILL crash test)
         run: ctest --test-dir build --output-on-failure
       - name: Benchmark smoke (Release)
         if: matrix.build_type == 'Release'

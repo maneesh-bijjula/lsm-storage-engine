@@ -171,6 +171,50 @@ int main() {
     const double scan_ms = ms_since(tr);
     std::cout << "range_scan: " << (scanned_total / (scan_ms / 1000.0)) << " keys/s (" << scanned_total << " keys in " << scan_ms << " ms)\n";
 
+    // 7. Early-stop streaming Iterator (LIMIT 100 across 40K live keys).
+    auto ti = Clock::now();
+    size_t iter_total = 0;
+    for (int i = 0; i < 100; ++i) {
+        auto it = db->new_iterator("tenant:acme:service:orders:key:00020000");
+        int n = 0;
+        while (it.valid() && n < 100) {
+            ++n;
+            it.next();
+        }
+        iter_total += n;
+    }
+    const double iter_ms = ms_since(ti);
+    std::cout << "streaming_iterator_limit100: " << (iter_ms * 1000.0 / 100.0) << " us/query (" << iter_total << " keys)\n";
+
+    // 8. Foreground write tail latency: inline sync flush vs async immutable MemTable flush.
+    auto measure_write_tail = [&](bool async_flush, const char* label) {
+        const fs::path wdir = fs::temp_directory_path() / (async_flush ? "lsm_bench_async" : "lsm_bench_sync");
+        fs::remove_all(wdir);
+        lsm::DBOptions wopts;
+        wopts.memtable_flush_bytes = 256 * 1024;
+        wopts.l0_compaction_trigger = 4;
+        wopts.async_flush = async_flush;
+        auto wdb = lsm::LSMDB::open(wdir, wopts);
+
+        constexpr int kTailWrites = 20000;
+        std::vector<Clock::duration> lats;
+        lats.reserve(kTailWrites);
+        for (int i = 0; i < kTailWrites; ++i) {
+            auto w0 = Clock::now();
+            wdb->put(keys[i], value);
+            lats.push_back(Clock::now() - w0);
+        }
+        std::sort(lats.begin(), lats.end());
+        std::cout << label << ": p50=" << us_of(lats[kTailWrites * 50 / 100])
+                  << "us p99=" << us_of(lats[kTailWrites * 99 / 100])
+                  << "us max=" << us_of(lats.back()) << "us\n";
+        wdb.reset();
+        fs::remove_all(wdir);
+    };
+    measure_write_tail(false, "write_tail_sync_flush ");
+    measure_write_tail(true,  "write_tail_async_flush");
+
+    db.reset();
     fs::remove_all(dir);
     return 0;
 }
