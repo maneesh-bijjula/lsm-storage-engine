@@ -1,0 +1,6 @@
+build/
+build-*/
+data/
+*.db
+.DS_Store
+compile_commands.json
