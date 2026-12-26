@@ -10,6 +10,7 @@
 #include <stdexcept>
 
 #include "lsm/coding.hpp"
+#include "lsm/wal.hpp"
 
 namespace lsm {
 namespace {
@@ -42,6 +43,23 @@ void write_block_payload(std::ofstream& out, const std::string& payload, uint64_
     cursor += frame.size();
 }
 
+size_t common_prefix_len(std::string_view a, std::string_view b) {
+    const size_t n = std::min(a.size(), b.size());
+    size_t i = 0;
+    while (i < n && a[i] == b[i]) {
+        ++i;
+    }
+    return i;
+}
+
+size_t estimate_records_bytes(const std::vector<SSTableRecord>& recs) {
+    size_t bytes = sizeof(std::vector<SSTableRecord>);
+    for (const auto& r : recs) {
+        bytes += sizeof(SSTableRecord) + r.key.size() + r.value.size();
+    }
+    return bytes;
+}
+
 }  // namespace
 
 void SSTable::write_from_entries(
@@ -61,10 +79,11 @@ void SSTable::write_from_entries(
     }
 
     std::vector<BlockIndexEntry> index;
-    std::vector<std::string> all_keys;
-    all_keys.reserve(sorted_entries.size());
+    std::vector<std::string> unique_keys;
+    unique_keys.reserve(sorted_entries.size());
 
     std::string block_buf;
+    std::string prev_key;
     std::string block_max_key;
     uint64_t cursor = 0;
 
@@ -75,16 +94,27 @@ void SSTable::write_from_entries(
         write_block_payload(out, block_buf, cursor, size);
         index.push_back(BlockIndexEntry{block_max_key, offset, size});
         block_buf.clear();
+        prev_key.clear();
         block_max_key.clear();
     };
 
     for (const auto& rec : sorted_entries) {
-        all_keys.push_back(rec.key);
-        coding::append_u8(block_buf, rec.tombstone ? 1u : 0u);
-        coding::append_u32(block_buf, static_cast<uint32_t>(rec.key.size()));
+        if (unique_keys.empty() || unique_keys.back() != rec.key) {
+            unique_keys.push_back(rec.key);
+        }
+        const size_t shared = prev_key.empty() ? 0 : common_prefix_len(prev_key, rec.key);
+        const size_t unshared = rec.key.size() - shared;
+
+        // Prefix-compressed record: [shared:u32][unshared:u32][vlen:u32][tomb:u8][seq:u64][unshared_key][val]
+        coding::append_u32(block_buf, static_cast<uint32_t>(shared));
+        coding::append_u32(block_buf, static_cast<uint32_t>(unshared));
         coding::append_u32(block_buf, static_cast<uint32_t>(rec.value.size()));
-        block_buf.append(rec.key);
+        coding::append_u8(block_buf, rec.tombstone ? 1u : 0u);
+        coding::append_u64(block_buf, rec.seq);
+        block_buf.append(rec.key.data() + shared, unshared);
         block_buf.append(rec.value);
+
+        prev_key = rec.key;
         block_max_key = rec.key;
         if (block_buf.size() >= kTargetBlockBytes) {
             flush_block();
@@ -105,13 +135,13 @@ void SSTable::write_from_entries(
     uint32_t index_size = 0;
     write_block_payload(out, index_buf, cursor, index_size);
 
-    // Write serialized Bloom filter block.
+    // Write serialized Bloom filter over unique keys.
     const uint64_t bloom_offset = cursor;
-    const BloomFilter bf = BloomFilter::build(all_keys, bloom_bits_per_key);
+    const BloomFilter bf = BloomFilter::build(unique_keys, bloom_bits_per_key);
     uint32_t bloom_size = 0;
     write_block_payload(out, bf.encode(), cursor, bloom_size);
 
-    // Write fixed-metadata footer: min_key, max_key, offsets, sizes, entry_count, magic, crc.
+    // Footer: [index_off:u64][index_sz:u32][bloom_off:u64][bloom_sz:u32][entries:u64][min_len:u32][max_len:u32][min][max][crc:u32][footer_len:u32][magic:u64]
     std::string footer;
     const std::string& min_key = sorted_entries.front().key;
     const std::string& max_key = sorted_entries.back().key;
@@ -132,13 +162,14 @@ void SSTable::write_from_entries(
     out.flush();
     out.close();
 
-    // fsync temp file before atomic rename.
+    // POSIX crash durability: fsync temp file, atomic rename, then fsync parent directory.
     const int fd = ::open(tmp_path.c_str(), O_RDONLY);
     if (fd >= 0) {
-        ::fsync(fd);
+        (void)::fsync(fd);
         ::close(fd);
     }
     std::filesystem::rename(tmp_path, path);
+    WriteAheadLog::fsync_directory(path.parent_path());
 }
 
 SSTable::~SSTable() {
@@ -154,7 +185,7 @@ std::shared_ptr<SSTable> SSTable::open(std::filesystem::path path, uint64_t id, 
     tbl->id_ = id;
     tbl->level_ = level;
     tbl->file_size_ = std::filesystem::file_size(tbl->path_);
-    if (tbl->file_size_ < 16) {
+    if (tbl->file_size_ < 20) {
         throw std::runtime_error("Corrupted SSTable (too small): " + tbl->path_.string());
     }
 
@@ -163,18 +194,17 @@ std::shared_ptr<SSTable> SSTable::open(std::filesystem::path path, uint64_t id, 
         throw std::runtime_error("Failed to open SSTable: " + tbl->path_.string());
     }
 
-    // Read trailing [footer_len:u32][magic:u64].
     char tail[12];
     pread_exact(tbl->fd_, tail, 12, tbl->file_size_ - 12);
     const uint32_t footer_len = coding::decode_u32(tail);
     const uint64_t magic = coding::decode_u64(tail + 4);
-    if (magic != kMagic || footer_len < 40 || footer_len + 8 > tbl->file_size_) {
+    if (magic != kMagic || footer_len < 48 || static_cast<uint64_t>(footer_len) + 8 > tbl->file_size_) {
         throw std::runtime_error("Corrupted SSTable footer: " + tbl->path_.string());
     }
 
     std::string footer(footer_len, '\0');
-    pread_exact(tbl->fd_, footer.data(), footer_len, tbl->file_size_ - 8 - footer_len);
-    // Verify CRC over footer payload (excluding trailing crc32 + footer_len fields).
+    const uint64_t footer_start = tbl->file_size_ - 8 - footer_len;
+    pread_exact(tbl->fd_, footer.data(), footer_len, footer_start);
     const size_t body_len = footer_len - 8;
     const uint32_t expected_crc = coding::decode_u32(footer.data() + body_len);
     if (coding::crc32(footer.data(), body_len) != expected_crc) {
@@ -191,25 +221,37 @@ std::shared_ptr<SSTable> SSTable::open(std::filesystem::path path, uint64_t id, 
     if (40ULL + min_len + max_len > body_len) {
         throw std::runtime_error("SSTable footer bounds invalid");
     }
+    if (index_size < 8 || index_offset > footer_start || static_cast<uint64_t>(index_size) > footer_start - index_offset) {
+        throw std::runtime_error("SSTable index bounds invalid");
+    }
+    if (bloom_size > 0 && (bloom_size < 4 || bloom_offset > footer_start || static_cast<uint64_t>(bloom_size) > footer_start - bloom_offset)) {
+        throw std::runtime_error("SSTable Bloom filter bounds invalid");
+    }
     tbl->min_key_.assign(footer.data() + 40, min_len);
     tbl->max_key_.assign(footer.data() + 40 + min_len, max_len);
 
-    // Load sparse block index into memory.
+    // Load and validate sparse block index.
     std::string idx_frame(index_size, '\0');
     pread_exact(tbl->fd_, idx_frame.data(), index_size, index_offset);
-    if (index_size < 8 || coding::crc32(idx_frame.data() + 4, index_size - 4) != coding::decode_u32(idx_frame.data())) {
+    if (coding::crc32(idx_frame.data() + 4, index_size - 4) != coding::decode_u32(idx_frame.data())) {
         throw std::runtime_error("SSTable index CRC mismatch");
     }
     const char* p = idx_frame.data() + 4;
     const char* end = idx_frame.data() + index_size;
     const uint32_t num_blocks = coding::decode_u32(p);
     p += 4;
+    // Each index entry requires at least 16 bytes (klen + offset + size).
+    if (static_cast<uint64_t>(num_blocks) > static_cast<uint64_t>(end - p) / 16ULL) {
+        throw std::runtime_error("SSTable index block count exceeds payload");
+    }
     tbl->index_.reserve(num_blocks);
     for (uint32_t i = 0; i < num_blocks; ++i) {
-        if (p + 4 > end) throw std::runtime_error("SSTable index truncated");
+        if (static_cast<size_t>(end - p) < 4) throw std::runtime_error("SSTable index truncated");
         const uint32_t klen = coding::decode_u32(p);
         p += 4;
-        if (p + klen + 12 > end) throw std::runtime_error("SSTable index entry truncated");
+        if (static_cast<size_t>(end - p) < static_cast<size_t>(klen) + 12) {
+            throw std::runtime_error("SSTable index entry truncated");
+        }
         BlockIndexEntry e;
         e.max_key.assign(p, klen);
         p += klen;
@@ -217,51 +259,86 @@ std::shared_ptr<SSTable> SSTable::open(std::filesystem::path path, uint64_t id, 
         p += 8;
         e.size = coding::decode_u32(p);
         p += 4;
+        if (e.size < 4 || e.offset > index_offset || static_cast<uint64_t>(e.size) > index_offset - e.offset) {
+            throw std::runtime_error("SSTable data block bounds invalid");
+        }
         tbl->index_.push_back(std::move(e));
     }
 
-    // Load Bloom filter block into memory.
+    // Load Bloom filter block.
     if (bloom_size >= 4) {
         std::string bf_frame(bloom_size, '\0');
         pread_exact(tbl->fd_, bf_frame.data(), bloom_size, bloom_offset);
         if (coding::crc32(bf_frame.data() + 4, bloom_size - 4) != coding::decode_u32(bf_frame.data())) {
             throw std::runtime_error("SSTable Bloom filter CRC mismatch");
         }
-        BloomFilter::decode(std::string_view(bf_frame.data() + 4, bloom_size - 4), tbl->bloom_);
+        if (!BloomFilter::decode(std::string_view(bf_frame.data() + 4, bloom_size - 4), tbl->bloom_)) {
+            throw std::runtime_error("SSTable Bloom filter payload invalid");
+        }
     }
 
     return tbl;
 }
 
-std::vector<SSTableRecord> SSTable::read_block(const BlockIndexEntry& idx) const {
+std::shared_ptr<const std::vector<SSTableRecord>> SSTable::read_block(
+    const BlockIndexEntry& idx,
+    BlockCacheType* block_cache,
+    ReadMetrics* metrics) const {
+    if (block_cache != nullptr) {
+        if (auto cached = block_cache->get(id_, idx.offset); cached != nullptr) {
+            if (metrics) ++metrics->block_cache_hits;
+            return cached;
+        }
+    }
+
+    if (metrics) ++metrics->blocks_read;
     std::string frame(idx.size, '\0');
     pread_exact(fd_, frame.data(), idx.size, idx.offset);
     if (idx.size < 4 || coding::crc32(frame.data() + 4, idx.size - 4) != coding::decode_u32(frame.data())) {
         throw std::runtime_error("SSTable data block CRC mismatch: " + path_.string());
     }
 
-    std::vector<SSTableRecord> out;
+    auto out = std::make_shared<std::vector<SSTableRecord>>();
     const char* p = frame.data() + 4;
     const char* end = frame.data() + idx.size;
+    std::string prev_key;
     while (p < end) {
-        if (p + 9 > end) throw std::runtime_error("SSTable record header truncated");
-        const bool tombstone = static_cast<uint8_t>(p[0]) != 0;
-        const uint32_t klen = coding::decode_u32(p + 1);
-        const uint32_t vlen = coding::decode_u32(p + 5);
-        p += 9;
-        if (p + klen + vlen > end) throw std::runtime_error("SSTable record payload truncated");
+        if (static_cast<size_t>(end - p) < 21) throw std::runtime_error("SSTable record header truncated");
+        const uint32_t shared = coding::decode_u32(p);
+        const uint32_t unshared = coding::decode_u32(p + 4);
+        const uint32_t vlen = coding::decode_u32(p + 8);
+        const bool tombstone = static_cast<uint8_t>(p[12]) != 0;
+        const uint64_t seq = coding::decode_u64(p + 13);
+        p += 21;
+        if (shared > prev_key.size() || static_cast<size_t>(end - p) < static_cast<size_t>(unshared) + static_cast<size_t>(vlen)) {
+            throw std::runtime_error("SSTable record payload corrupted");
+        }
         SSTableRecord rec;
-        rec.tombstone = tombstone;
-        rec.key.assign(p, klen);
-        p += klen;
+        rec.key.reserve(shared + unshared);
+        rec.key.append(prev_key.data(), shared);
+        rec.key.append(p, unshared);
+        p += unshared;
         rec.value.assign(p, vlen);
         p += vlen;
-        out.push_back(std::move(rec));
+        rec.seq = seq;
+        rec.tombstone = tombstone;
+        prev_key = rec.key;
+        out->push_back(std::move(rec));
+    }
+
+    if (block_cache != nullptr) {
+        block_cache->put(id_, idx.offset, out, estimate_records_bytes(*out));
     }
     return out;
 }
 
-bool SSTable::get(std::string_view key, ValueEntry& out, bool use_bloom, ReadMetrics* metrics) const {
+bool SSTable::get(
+    std::string_view key,
+    uint64_t read_seq,
+    ValueEntry& out,
+    bool use_bloom,
+    BlockCacheType* block_cache,
+    ReadMetrics* metrics) const {
     if (key < min_key_ || key > max_key_) {
         return false;
     }
@@ -273,22 +350,30 @@ bool SSTable::get(std::string_view key, ValueEntry& out, bool use_bloom, ReadMet
         }
     }
 
-    // Binary search sparse index for first block whose max_key >= key.
     auto it = std::lower_bound(
         index_.begin(), index_.end(), key,
         [](const BlockIndexEntry& entry, std::string_view k) { return entry.max_key < k; });
-    if (it == index_.end()) {
-        return false;
-    }
 
-    if (metrics) ++metrics->blocks_read;
-    const auto recs = read_block(*it);
-    auto r = std::lower_bound(
-        recs.begin(), recs.end(), key,
-        [](const SSTableRecord& rec, std::string_view k) { return rec.key < k; });
-    if (r != recs.end() && r->key == key) {
-        out = ValueEntry{r->value, r->tombstone};
-        return true;
+    // A key with multiple MVCC versions can span across a block boundary when older
+    // versions sit at the start of the next block.
+    for (; it != index_.end(); ++it) {
+        if (it != index_.begin() && std::prev(it)->max_key > key) {
+            break;
+        }
+        const auto recs = read_block(*it, block_cache, metrics);
+        auto r = std::lower_bound(
+            recs->begin(), recs->end(), key,
+            [](const SSTableRecord& rec, std::string_view k) { return rec.key < k; });
+        while (r != recs->end() && r->key == key) {
+            if (r->seq <= read_seq) {
+                out = ValueEntry{r->value, r->tombstone, r->seq};
+                return true;
+            }
+            ++r;
+        }
+        if (it->max_key > key) {
+            break;
+        }
     }
     return false;
 }
@@ -297,13 +382,13 @@ std::vector<SSTableRecord> SSTable::read_all() const {
     std::vector<SSTableRecord> all;
     all.reserve(static_cast<size_t>(entry_count_));
     for (const auto& idx : index_) {
-        auto blk = read_block(idx);
-        all.insert(all.end(), std::make_move_iterator(blk.begin()), std::make_move_iterator(blk.end()));
+        const auto blk = read_block(idx, nullptr, nullptr);
+        all.insert(all.end(), blk->begin(), blk->end());
     }
     return all;
 }
 
-std::vector<SSTableRecord> SSTable::scan(std::string_view start_key, std::string_view end_key) const {
+std::vector<SSTableRecord> SSTable::scan(std::string_view start_key, std::string_view end_key, BlockCacheType* block_cache) const {
     std::vector<SSTableRecord> out;
     if (!end_key.empty() && min_key_ >= end_key) return out;
     if (!start_key.empty() && max_key_ < start_key) return out;
@@ -313,11 +398,11 @@ std::vector<SSTableRecord> SSTable::scan(std::string_view start_key, std::string
                   : std::lower_bound(index_.begin(), index_.end(), start_key,
                                      [](const BlockIndexEntry& entry, std::string_view k) { return entry.max_key < k; });
     for (; it != index_.end(); ++it) {
-        auto blk = read_block(*it);
-        for (auto& rec : blk) {
+        const auto blk = read_block(*it, block_cache, nullptr);
+        for (const auto& rec : *blk) {
             if (!start_key.empty() && rec.key < start_key) continue;
             if (!end_key.empty() && rec.key >= end_key) return out;
-            out.push_back(std::move(rec));
+            out.push_back(rec);
         }
     }
     return out;
