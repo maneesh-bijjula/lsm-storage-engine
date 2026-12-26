@@ -1,52 +1,42 @@
 # LSM Storage Engine
 
-A zero-dependency embedded **C++20** Log-Structured Merge-Tree key-value storage engine inspired by LevelDB and RocksDB. Implements a CRC32-protected Write-Ahead Log with torn-tail crash recovery, probabilistic SkipList MemTable, immutable block-indexed SSTables with embedded Bloom filters, atomic `MANIFEST` persistence, and K-way merge leveled compaction.
+A zero-dependency embedded **C++20** Log-Structured Merge-Tree key-value storage engine inspired by LevelDB and RocksDB. Implements a CRC32 Write-Ahead Log with atomic `WriteBatch` commits and torn-tail crash recovery, MVCC point-in-time snapshots, an ordered SkipList MemTable, prefix-compressed SSTables with embedded Bloom filters, a fixed-byte LRU block cache, atomic `MANIFEST` persistence, and snapshot-safe leveled compaction.
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    Client["CLI / Caller"] --> Write["Write Path · WAL (CRC32) → SkipList MemTable"]
-    Write --> Flush["MemTable Flush → Immutable L0 SSTable"]
-    Flush --> Compact["K-Way Merge Leveled Compaction · L0 → L1 → L2"]
-    Compact --> Manifest["Atomic MANIFEST (temp + fsync + rename)"]
-    Client --> Read["Read Path · MemTable → L0 → Binary-Search L1/L2"]
-    Read --> Bloom["Bloom Filter · Sparse Block Index · pread()"]
+    Client["CLI / Caller"] --> Write["Write Path · WriteBatch / Put / Del → WAL (CRC32) → MVCC SkipList"]
+    Write --> Flush["Flush → Prefix-Compressed L0 SSTable (LSMTABL2)"]
+    Flush --> Compact["Snapshot-Safe K-Way Merge Compaction · L0 → L1 → L2"]
+    Compact --> Manifest["Atomic MANIFEST + Directory fsync()"]
+    Client --> Read["Read Path · Snapshot Seq → MemTable → L0 → Binary-Search L1/L2"]
+    Read --> Cache["Bloom Filter → Sparse Block Index → LRU Block Cache → pread()"]
 ```
 
 ## Key Engineering Highlights
 
-- **Write-Ahead Log (`src/wal.cpp`):** Append-only binary log (`[len][crc32][op][key_len][val_len][key][val]`) with IEEE CRC32 verification per record, optional `fsync` durability, WAL truncation after SSTable flush, and safe recovery that discards partial/corrupted tail writes on restart.
-- **SkipList MemTable (`include/lsm/skiplist.hpp`):** Ordered probabilistic map supporting `O(log N)` writes/lookups, tombstone deletions, exact byte-usage accounting, and deterministic snapshot flushes.
-- **SSTables & `pread()` (`src/sstable.cpp`):** Immutable sorted tables built from 4 KB CRC32-checked data blocks, binary-searched sparse block index, serialized Bloom filter metadata, and fixed footer. Cached read-only file descriptors with atomic `pread()` allow concurrent lock-free block reads without per-lookup `open`/`close` syscalls.
-- **Bloom Filters (`include/lsm/bloom.hpp`):** Double-hashed bitsets (Kirsch–Mitzenmacher optimization, default `10 bits/key` ≈ `0.8%` false-positive rate) checked before any data block read.
-- **Leveled Compaction & `MANIFEST` (`src/db.cpp`):** Multi-level storage (`L0` overlapping, `L1`–`L2` sorted non-overlapping) using a min-heap K-way merge to drop shadowed versions and reclaim tombstones at the bottom level, committed atomically via temp file + `fsync` + `rename`.
-- **Concurrency & Safety:** Thread-safe reads and writes via `std::shared_mutex`, built strictly with `-Wall -Wextra -Wpedantic -Wshadow`, and verified under AddressSanitizer and UndefinedBehaviorSanitizer in CI.
+- **MVCC & Point-in-Time Snapshots (`include/lsm/db.hpp`, `src/db.cpp`):** Monotonic sequence numbers persisted in `MANIFEST` with `(key ASC, seq DESC)` ordering across the SkipList MemTable and SSTables. RAII `Snapshot` handles pin historical versions and prevent leveled compaction from reclaiming shadowed values or tombstones visible to active readers.
+- **Atomic `WriteBatch` & Crash-Safe WAL (`include/lsm/write_batch.hpp`, `src/wal.cpp`):** Append-only binary log with per-record IEEE CRC32 checksums. Multi-key batches serialize as a single framed record (`kBatch`), validated completely before replay so mid-batch crashes are all-or-nothing. Directory `fsync()` runs after every atomic `rename` for POSIX durability.
+- **Prefix-Compressed SSTables (`LSMTABL2`, `src/sstable.cpp`):** Immutable 4 KB CRC32-checked data blocks with shared-prefix key compression, binary-searched sparse block index, serialized Bloom filter (`10 bits/key` ≈ `0.8%` FPR), cached read-only descriptors using atomic `pread()`, and strict overflow/bounds validation on open.
+- **Fixed-Byte LRU Block Cache (`include/lsm/block_cache.hpp`):** Thread-safe byte-bounded doubly-linked-list LRU cache storing decoded SSTable blocks (`hits`, `misses`, `evictions`, `used_bytes`), cutting repeated hot-key reads to sub-microsecond latency.
+- **Snapshot-Safe Leveled Compaction:** Min-heap K-way merge (`L0` overlapping → `L1/L2` non-overlapping) preserving all versions newer than the oldest active snapshot and purging tombstones only at the bottom level when safe.
+- **Concurrency & Safety:** Thread-safe reads and writes via `std::shared_mutex`, zero external dependencies, strict `-Wall -Wextra -Wpedantic -Wshadow`, and cross-platform CI including AddressSanitizer and UndefinedBehaviorSanitizer.
 
 ## Benchmarks
 
-Measured on **Apple M3** (`arm64-apple-darwin27.2.0`), Apple Clang 21.0.0, C++20 `Release` (`50,000` keys, `128 B` values, `10 bits/key` Bloom filter).
+Apple M3 (`arm64-apple-darwin27.2.0`), Apple Clang 21.0.0, C++20 `Release` (`50,000` keys with shared tenant/service prefix, `128 B` values, `10 bits/key` Bloom filter, `8 MB` LRU block cache).
 
 | Workload | Result | Detail |
 | --- | ---: | --- |
-| Sequential writes (`50K` keys) | **`204,312 ops/s`** | `27.28 MB/s` (WAL + SkipList + SSTable flush) |
-| Random overwrites & deletes (`40K` ops) | **`138,996 ops/s`** | `287.8 ms` total |
-| Leveled compaction | **`33.44%` reclaimed** | `8.68 MB → 5.78 MB` in `48.9 ms` |
-| Missing-key reads — Bloom OFF | `122,895 ops/s` | `p50 = 9.96 µs` · `15,970` blocks read |
-| Missing-key reads — Bloom ON | **`6,865,086 ops/s`** | `p50 = 0.04 µs` · `131` blocks read (`99.2%` skipped, **55.9× faster**) |
-| Live-key point reads (`pread`) | **`88,067 ops/s`** | `p50 = 10.17 µs` · `p99 = 16.21 µs` |
-| Range scan (`50K` keys, `pread`) | **`2,362,572 keys/s`** | `21.2 ms` total |
-
-### `ifstream` vs. Cached `fd` + `pread()`
-
-Replacing per-read `std::ifstream` open/seek/close with a cached read-only descriptor and atomic `pread()` doubled read and scan throughput:
-
-| Workload | `std::ifstream` | Cached `fd` + `pread()` | Gain |
-| --- | ---: | ---: | ---: |
-| Live-key point reads | `41,881 ops/s` (`p50 = 23.38 µs`) | **`88,067 ops/s`** (`p50 = 10.17 µs`) | **2.10×** |
-| Range scan (`50K` keys) | `1,087,344 keys/s` | **`2,362,572 keys/s`** | **2.17×** |
-| Missing-key reads (Bloom OFF) | `52,686 ops/s` (`p50 = 22.92 µs`) | **`122,895 ops/s`** (`p50 = 9.96 µs`) | **2.33×** |
-| Missing-key reads (Bloom ON) | `4,278,189 ops/s` | **`6,865,086 ops/s`** | **1.60×** |
+| Sequential writes (`50K` keys) | **`164,962 ops/s`** | `26.27 MB/s` (WAL + MVCC SkipList + flush) |
+| Atomic `WriteBatch` (`100` ops/batch) | **`341,015 ops/s`** | `2.07×` faster than individual writes |
+| Prefix compression + compaction | **`35.0%` reclaimed** | `9.09 MB → 5.91 MB` in `26.9 ms` (`0.93×` of `6.37 MB` raw live data) |
+| Missing-key reads — Bloom OFF | `104,130 ops/s` | `p50 = 10.83 µs` · `15,958` blocks read |
+| Missing-key reads — Bloom ON | **`5,336,239 ops/s`** | `p50 = 0.08 µs` · `141` blocks read (`99.1%` skipped, **51.2× faster**) |
+| Hot-key reads — Block Cache OFF | `92,115 ops/s` | `p50 = 10.75 µs` · `p99 = 13.75 µs` |
+| Hot-key reads — Block Cache ON | **`4,132,445 ops/s`** | `p50 = 0.21 µs` · `p99 = 0.29 µs` (`99.9%` hit rate, **44.9× faster**) |
+| Range scan (`50K` keys, warm cache) | **`4,407,001 keys/s`** | `11.35 ms` total |
 
 ## Build, Test & CLI
 
@@ -72,16 +62,20 @@ Interactive CLI:
 ./build/lsm_cli ./data/demo
 ```
 
-Commands: `put <key> <val>`, `get <key>`, `del <key>`, `scan [start] [end]`, `compact`, `stats`, `quit`.
+Commands: `put <k> <v>`, `get <k>`, `del <k>`, `scan [start] [end]`, `snap`, `gets <id> <k>`, `dropsnap <id>`, `compact`, `stats`, `quit`.
 
 ## Test Coverage
 
-`tests/lsm_tests.cpp` uses an always-on `CHECK` macro (active in both Debug and Release builds) covering:
-- SkipList ordering, overwrites, and tombstone markers
-- Bloom filter zero-false-negative guarantee, binary round-trip, and empirical FPR (`< 2.5%`)
+`tests/lsm_tests.cpp` runs 9 tests using an always-on `CHECK` macro (active in both Debug and Release):
+- MVCC SkipList `(key ASC, seq DESC)` ordering and tombstones
+- Bloom filter zero false negatives, binary round-trip, and empirical FPR (`< 2.5%`)
+- Fixed-byte LRU BlockCache hit, miss, and eviction accounting
 - WAL crash recovery with appended torn/corrupted tail bytes and post-repair durability
+- Atomic `WriteBatch` commit and truncated mid-batch recovery (all-or-nothing)
+- Point-in-time `Snapshot` isolation across overwrites, deletes, flushes, and leveled compaction
 - Multi-flush leveled compaction, space reclamation, `MANIFEST` reopen, and bounded range scans
-- Concurrent multi-threaded reader/writer stress test
+- Corrupted SSTable footer magic and data-block CRC rejection
+- Concurrent multi-threaded readers, writers, and snapshots stress test
 
 ## License
 

@@ -2,12 +2,12 @@
 
 #include <cstdint>
 #include <filesystem>
-#include <optional>
+#include <memory>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
+#include "lsm/block_cache.hpp"
 #include "lsm/bloom.hpp"
 #include "lsm/skiplist.hpp"
 
@@ -16,8 +16,11 @@ namespace lsm {
 struct SSTableRecord {
     std::string key;
     std::string value;
+    uint64_t seq = 0;
     bool tombstone = false;
 };
+
+using BlockCacheType = BlockCache<std::vector<SSTableRecord>>;
 
 struct BlockIndexEntry {
     std::string max_key;
@@ -29,13 +32,18 @@ struct ReadMetrics {
     uint64_t bloom_checked = 0;
     uint64_t bloom_skipped = 0;
     uint64_t blocks_read = 0;
+    uint64_t block_cache_hits = 0;
 };
 
-// Immutable Sorted String Table (SSTable) with 4KB CRC-checked data blocks,
-// sparse block index (binary-searched), and embedded serialized Bloom filter.
+// Immutable Sorted String Table (LSMTABL2) with:
+//   - Prefix-compressed 4KB CRC32-checked data blocks (sorted by key ASC, seq DESC)
+//   - Binary-searched sparse block index
+//   - Serialized Bloom filter block
+//   - Cached read-only file descriptor using atomic pread()
+//   - Optional shared LRU BlockCache of decoded blocks
 class SSTable {
 public:
-    static constexpr uint64_t kMagic = 0x4C534D5441424C31ULL;  // "LSMTABL1"
+    static constexpr uint64_t kMagic = 0x4C534D5441424C32ULL;  // "LSMTABL2"
     static constexpr size_t kTargetBlockBytes = 4096;
 
     static void write_from_entries(
@@ -50,14 +58,17 @@ public:
     SSTable(const SSTable&) = delete;
     SSTable& operator=(const SSTable&) = delete;
 
-    // Returns found=true when key exists in this SSTable (tombstone may be true).
-    bool get(std::string_view key, ValueEntry& out, bool use_bloom, ReadMetrics* metrics) const;
+    // Returns found=true when a version of key with seq <= read_seq exists in this SSTable.
+    bool get(
+        std::string_view key,
+        uint64_t read_seq,
+        ValueEntry& out,
+        bool use_bloom,
+        BlockCacheType* block_cache,
+        ReadMetrics* metrics) const;
 
-    // Reads all records from the table in sorted key order (used during compaction & scans).
     std::vector<SSTableRecord> read_all() const;
-
-    // Reads records with key in [start_key, end_key) (empty end_key = unbounded).
-    std::vector<SSTableRecord> scan(std::string_view start_key, std::string_view end_key) const;
+    std::vector<SSTableRecord> scan(std::string_view start_key, std::string_view end_key, BlockCacheType* block_cache = nullptr) const;
 
     uint64_t id() const { return id_; }
     int level() const { return level_; }
@@ -69,7 +80,10 @@ public:
     uint64_t entry_count() const { return entry_count_; }
 
 private:
-    std::vector<SSTableRecord> read_block(const BlockIndexEntry& idx) const;
+    std::shared_ptr<const std::vector<SSTableRecord>> read_block(
+        const BlockIndexEntry& idx,
+        BlockCacheType* block_cache,
+        ReadMetrics* metrics) const;
 
     std::filesystem::path path_;
     int fd_ = -1;

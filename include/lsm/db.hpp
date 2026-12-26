@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -15,21 +16,51 @@
 
 #include "lsm/sstable.hpp"
 #include "lsm/wal.hpp"
+#include "lsm/write_batch.hpp"
 
 namespace lsm {
 
+class LSMDB;
+
+// Lightweight RAII MVCC point-in-time snapshot handle.
+// Prevents compaction from discarding versions/tombstones visible at seq_.
+class Snapshot {
+public:
+    Snapshot() = default;
+    ~Snapshot();
+
+    Snapshot(const Snapshot&) = delete;
+    Snapshot& operator=(const Snapshot&) = delete;
+    Snapshot(Snapshot&& other) noexcept;
+    Snapshot& operator=(Snapshot&& other) noexcept;
+
+    uint64_t seq() const { return seq_; }
+    bool valid() const { return db_ != nullptr; }
+
+private:
+    friend class LSMDB;
+    Snapshot(LSMDB* db, uint64_t seq) : db_(db), seq_(seq) {}
+
+    LSMDB* db_ = nullptr;
+    uint64_t seq_ = 0;
+};
+
 struct DBOptions {
-    size_t memtable_flush_bytes = 256 * 1024;  // 256 KB default for snappy demo/tests.
-    size_t l0_compaction_trigger = 4;          // Compact L0 -> L1 once 4 SSTables accumulate.
-    size_t max_sst_bytes = 512 * 1024;         // Target SSTable file size on compacted levels.
-    uint32_t bloom_bits_per_key = 10;          // ~0.8% FP rate.
-    bool sync_wal = false;                     // fsync every write when true.
+    size_t memtable_flush_bytes = 256 * 1024;
+    size_t l0_compaction_trigger = 4;
+    size_t max_sst_bytes = 512 * 1024;
+    size_t block_cache_bytes = 4 * 1024 * 1024;  // 4 MB decoded-block LRU cache.
+    uint32_t bloom_bits_per_key = 10;
+    bool sync_wal = false;
     bool use_bloom_filters = true;
+    bool use_block_cache = true;
 };
 
 struct DBStats {
     size_t memtable_entries = 0;
     size_t memtable_bytes = 0;
+    uint64_t current_seq = 0;
+    size_t active_snapshots = 0;
     std::array<size_t, 3> level_files{};
     std::array<uint64_t, 3> level_bytes{};
     uint64_t total_sst_bytes = 0;
@@ -38,11 +69,15 @@ struct DBStats {
     uint64_t wal_replayed_records = 0;
     uint64_t wal_corrupted_tail_bytes = 0;
     ReadMetrics reads;
+    BlockCacheStats block_cache;
 };
 
-// Thread-safe embedded LSM-Tree key-value storage engine.
-// Write path: WAL (CRC32) -> SkipList MemTable -> Flush to L0 SSTable -> Leveled Compaction (L0 -> L1 -> L2).
-// Read path:  MemTable -> L0 (newest first) -> L1 -> L2 (non-overlapping binary search + Bloom filters).
+// Thread-safe embedded LSM-Tree storage engine with:
+//   - CRC32 Write-Ahead Log & atomic WriteBatch commits
+//   - MVCC sequence numbers & point-in-time Snapshots
+//   - SkipList MemTable (key ASC, seq DESC)
+//   - Prefix-compressed Bloom-filtered SSTables with pread() & shared LRU BlockCache
+//   - Snapshot-safe K-way merge leveled compaction (L0 -> L1 -> L2) & atomic MANIFEST
 class LSMDB {
 public:
     static constexpr int kNumLevels = 3;
@@ -55,17 +90,28 @@ public:
 
     void put(std::string_view key, std::string_view value);
     void del(std::string_view key);
-    std::optional<std::string> get(std::string_view key) const;
-    std::vector<std::pair<std::string, std::string>> scan(std::string_view start_key, std::string_view end_key = "") const;
+    void write(const WriteBatch& batch);
+
+    Snapshot snapshot();
+    std::optional<std::string> get(std::string_view key, const Snapshot* snap = nullptr) const;
+    std::vector<std::pair<std::string, std::string>> scan(
+        std::string_view start_key,
+        std::string_view end_key = "",
+        const Snapshot* snap = nullptr) const;
 
     void flush();
     void compact_all();
     DBStats stats() const;
 
     void set_use_bloom_filters(bool enabled);
+    void set_use_block_cache(bool enabled);
 
 private:
+    friend class Snapshot;
+
     explicit LSMDB(std::filesystem::path dir, DBOptions options);
+    void release_snapshot(uint64_t seq);
+    uint64_t oldest_snapshot_seq_locked() const;
 
     void recover();
     void load_manifest();
@@ -82,7 +128,10 @@ private:
     std::unique_ptr<WriteAheadLog> wal_;
     SkipList memtable_;
     uint64_t next_sst_id_ = 1;
+    uint64_t next_seq_ = 1;
     std::array<std::vector<std::shared_ptr<SSTable>>, kNumLevels> levels_;
+    std::map<uint64_t, size_t> active_snapshots_;  // seq -> refcount
+    mutable BlockCacheType block_cache_;
 
     uint64_t logical_flushed_writes_ = 0;
     uint64_t compactions_run_ = 0;
