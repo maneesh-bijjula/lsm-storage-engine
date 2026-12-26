@@ -131,6 +131,7 @@ void test_wal_crash_recovery_with_torn_tail() {
     auto reopened = lsm::LSMDB::open(dir);
     CHECK(reopened->get("after") == "ok");
     CHECK(reopened->stats().wal_corrupted_tail_bytes == 0);
+    reopened.reset();
 
     fs::remove_all(dir);
     std::cout << "[PASS] wal_crash_recovery_with_torn_tail\n";
@@ -166,6 +167,7 @@ void test_write_batch_atomicity_and_torn_batch() {
     CHECK(recovered->get("acct:b") == "110");
     CHECK(!recovered->get("temp:pending").has_value());
     CHECK(recovered->stats().wal_corrupted_tail_bytes > 0);
+    recovered.reset();
 
     fs::remove_all(dir);
     std::cout << "[PASS] write_batch_atomicity_and_torn_batch\n";
@@ -173,47 +175,45 @@ void test_write_batch_atomicity_and_torn_batch() {
 
 void test_mvcc_snapshots_survive_flush_and_compaction() {
     const auto dir = temp_dir("mvcc_snapshots");
-    lsm::DBOptions opts;
-    opts.memtable_flush_bytes = 2048;
-    opts.l0_compaction_trigger = 2;
-    auto db = lsm::LSMDB::open(dir, opts);
+    {
+        lsm::DBOptions opts;
+        opts.memtable_flush_bytes = 2048;
+        opts.l0_compaction_trigger = 2;
+        auto db = lsm::LSMDB::open(dir, opts);
 
-    db->put("doc:1", "version-1");
-    db->put("doc:2", "keep-me");
-    auto snap1 = db->snapshot();
+        db->put("doc:1", "version-1");
+        db->put("doc:2", "keep-me");
+        auto snap1 = db->snapshot();
 
-    db->put("doc:1", "version-2");
-    db->del("doc:2");
-    db->put("doc:3", "new-in-v2");
-    auto snap2 = db->snapshot();
+        db->put("doc:1", "version-2");
+        db->del("doc:2");
+        db->put("doc:3", "new-in-v2");
+        auto snap2 = db->snapshot();
 
-    // Force multiple flushes and full leveled compaction while snapshots are still active.
-    for (int i = 0; i < 120; ++i) {
-        db->put("pad:" + std::to_string(i), std::string(64, 'x'));
+        // Force multiple flushes and full leveled compaction while snapshots are still active.
+        for (int i = 0; i < 120; ++i) {
+            db->put("pad:" + std::to_string(i), std::string(64, 'x'));
+        }
+        db->put("doc:1", "version-3");
+        db->compact_all();
+
+        CHECK(db->get("doc:1") == "version-3");
+        CHECK(!db->get("doc:2").has_value());
+        CHECK(db->get("doc:3") == "new-in-v2");
+
+        CHECK(db->get("doc:1", &snap1) == "version-1");
+        CHECK(db->get("doc:2", &snap1) == "keep-me");
+        CHECK(!db->get("doc:3", &snap1).has_value());
+
+        CHECK(db->get("doc:1", &snap2) == "version-2");
+        CHECK(!db->get("doc:2", &snap2).has_value());
+        CHECK(db->get("doc:3", &snap2) == "new-in-v2");
+
+        const auto s1 = db->scan("doc:", "doc:~", &snap1);
+        CHECK(s1.size() == 2);
+        CHECK(s1[0].first == "doc:1" && s1[0].second == "version-1");
+        CHECK(s1[1].first == "doc:2" && s1[1].second == "keep-me");
     }
-    db->put("doc:1", "version-3");
-    db->compact_all();
-
-    // Latest view sees v3 and deleted doc:2.
-    CHECK(db->get("doc:1") == "version-3");
-    CHECK(!db->get("doc:2").has_value());
-    CHECK(db->get("doc:3") == "new-in-v2");
-
-    // Snapshot 1 still sees v1 and keep-me even after compaction.
-    CHECK(db->get("doc:1", &snap1) == "version-1");
-    CHECK(db->get("doc:2", &snap1) == "keep-me");
-    CHECK(!db->get("doc:3", &snap1).has_value());
-
-    // Snapshot 2 sees v2 and deleted doc:2.
-    CHECK(db->get("doc:1", &snap2) == "version-2");
-    CHECK(!db->get("doc:2", &snap2).has_value());
-    CHECK(db->get("doc:3", &snap2) == "new-in-v2");
-
-    // Range scan with snapshot respects historical state.
-    const auto s1 = db->scan("doc:", "doc:~", &snap1);
-    CHECK(s1.size() == 2);
-    CHECK(s1[0].first == "doc:1" && s1[0].second == "version-1");
-    CHECK(s1[1].first == "doc:2" && s1[1].second == "keep-me");
 
     fs::remove_all(dir);
     std::cout << "[PASS] mvcc_snapshots_survive_flush_and_compaction\n";
@@ -269,6 +269,7 @@ void test_flush_overwrite_compaction_and_scan() {
     auto reopened = lsm::LSMDB::open(dir, opts);
     CHECK(!reopened->get("user:0050").has_value());
     CHECK(reopened->get("user:0250").value() == "round-2-" + std::string(40, 'c'));
+    reopened.reset();
 
     fs::remove_all(dir);
     std::cout << "[PASS] flush_overwrite_compaction_and_scan\n";
@@ -321,41 +322,86 @@ void test_corrupted_sstable_rejected() {
 
 void test_concurrent_readers_writers_and_snapshots() {
     const auto dir = temp_dir("concurrency");
-    lsm::DBOptions opts;
-    opts.memtable_flush_bytes = 4096;
-    auto db = lsm::LSMDB::open(dir, opts);
+    {
+        lsm::DBOptions opts;
+        opts.memtable_flush_bytes = 4096;
+        auto db = lsm::LSMDB::open(dir, opts);
 
-    db->put("seed", "initial");
-    auto snap = db->snapshot();
+        db->put("seed", "initial");
+        auto snap = db->snapshot();
 
-    std::vector<std::thread> writers;
-    for (int t = 0; t < 4; ++t) {
-        writers.emplace_back([&, t] {
+        std::vector<std::thread> writers;
+        for (int t = 0; t < 4; ++t) {
+            writers.emplace_back([&, t] {
+                for (int i = 0; i < 200; ++i) {
+                    db->put("t" + std::to_string(t) + ":k" + std::to_string(i), "v" + std::to_string(i));
+                }
+            });
+        }
+        std::vector<std::thread> readers;
+        for (int t = 0; t < 4; ++t) {
+            readers.emplace_back([&, t] {
+                for (int i = 0; i < 300; ++i) {
+                    (void)db->get("t" + std::to_string(t % 4) + ":k" + std::to_string(i % 200));
+                    CHECK(db->get("seed", &snap) == "initial");
+                }
+            });
+        }
+        for (auto& th : writers) th.join();
+        for (auto& th : readers) th.join();
+
+        for (int t = 0; t < 4; ++t) {
             for (int i = 0; i < 200; ++i) {
-                db->put("t" + std::to_string(t) + ":k" + std::to_string(i), "v" + std::to_string(i));
+                CHECK(db->get("t" + std::to_string(t) + ":k" + std::to_string(i)) == "v" + std::to_string(i));
             }
-        });
-    }
-    std::vector<std::thread> readers;
-    for (int t = 0; t < 4; ++t) {
-        readers.emplace_back([&, t] {
-            for (int i = 0; i < 300; ++i) {
-                (void)db->get("t" + std::to_string(t % 4) + ":k" + std::to_string(i % 200));
-                CHECK(db->get("seed", &snap) == "initial");
-            }
-        });
-    }
-    for (auto& th : writers) th.join();
-    for (auto& th : readers) th.join();
-
-    for (int t = 0; t < 4; ++t) {
-        for (int i = 0; i < 200; ++i) {
-            CHECK(db->get("t" + std::to_string(t) + ":k" + std::to_string(i)) == "v" + std::to_string(i));
         }
     }
 
     fs::remove_all(dir);
     std::cout << "[PASS] concurrent_readers_writers_and_snapshots\n";
+}
+
+void test_streaming_iterator_and_async_bg_flush() {
+    const auto dir = temp_dir("async_iterator");
+    {
+        lsm::DBOptions opts;
+        opts.memtable_flush_bytes = 2048;
+        opts.l0_compaction_trigger = 3;
+        opts.async_flush = true;
+        auto db = lsm::LSMDB::open(dir, opts);
+
+        for (int i = 0; i < 400; ++i) {
+            char key[32];
+            std::snprintf(key, sizeof(key), "iter:%04d", i);
+            db->put(key, "v-" + std::to_string(i));
+        }
+        auto snap = db->snapshot();
+        db->del("iter:0010");
+        db->put("iter:0011", "newer");
+        db->flush();
+
+        auto it_snap = db->new_iterator("iter:0009", "iter:0013", &snap);
+        std::vector<std::pair<std::string, std::string>> got_snap;
+        while (it_snap.valid()) {
+            got_snap.emplace_back(std::string(it_snap.key()), std::string(it_snap.value()));
+            it_snap.next();
+        }
+        CHECK(got_snap.size() == 4);
+        CHECK(got_snap[1].first == "iter:0010" && got_snap[1].second == "v-10");
+        CHECK(got_snap[2].first == "iter:0011" && got_snap[2].second == "v-11");
+
+        auto it_lim = db->new_iterator("iter:0000");
+        int count = 0;
+        while (it_lim.valid() && count < 5) {
+            ++count;
+            it_lim.next();
+        }
+        CHECK(count == 5);
+        CHECK(db->stats().bg_flushes >= 1);
+    }
+
+    fs::remove_all(dir);
+    std::cout << "[PASS] streaming_iterator_and_async_bg_flush\n";
 }
 
 }  // namespace
@@ -370,6 +416,7 @@ int main() {
     test_flush_overwrite_compaction_and_scan();
     test_corrupted_sstable_rejected();
     test_concurrent_readers_writers_and_snapshots();
-    std::cout << "All 9 LSM storage engine v2 tests passed.\n";
+    test_streaming_iterator_and_async_bg_flush();
+    std::cout << "All 10 LSM storage engine v3 tests passed.\n";
     return 0;
 }

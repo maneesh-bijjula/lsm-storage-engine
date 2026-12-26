@@ -408,4 +408,19 @@ std::vector<SSTableRecord> SSTable::scan(std::string_view start_key, std::string
     return out;
 }
 
+size_t SSTable::find_block_for(std::string_view start_key) const {
+    if (start_key.empty()) return 0;
+    auto it = std::lower_bound(
+        index_.begin(), index_.end(), start_key,
+        [](const BlockIndexEntry& entry, std::string_view k) { return entry.max_key < k; });
+    return static_cast<size_t>(it - index_.begin());
+}
+
+std::shared_ptr<const std::vector<SSTableRecord>> SSTable::read_block_at(size_t block_idx, BlockCacheType* block_cache) const {
+    if (block_idx >= index_.size()) {
+        return nullptr;
+    }
+    return read_block(index_[block_idx], block_cache, nullptr);
+}
+
 }  // namespace lsm

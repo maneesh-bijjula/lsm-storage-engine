@@ -70,6 +70,11 @@ public:
     std::vector<SSTableRecord> read_all() const;
     std::vector<SSTableRecord> scan(std::string_view start_key, std::string_view end_key, BlockCacheType* block_cache = nullptr) const;
 
+    // Lazy block-level accessors used by streaming MVCC Iterator.
+    size_t block_count() const { return index_.size(); }
+    size_t find_block_for(std::string_view start_key) const;
+    std::shared_ptr<const std::vector<SSTableRecord>> read_block_at(size_t block_idx, BlockCacheType* block_cache = nullptr) const;
+
     uint64_t id() const { return id_; }
     int level() const { return level_; }
     void set_level(int lvl) { level_ = lvl; }
