@@ -76,6 +76,13 @@ Interactive CLI:
 ./build/lsm_cli ./data/demo
 ```
 
+Or run the published container package without building locally:
+
+```bash
+docker run --rm -it ghcr.io/maneesh-bijjula/lsm-storage-engine:latest
+docker run --rm --entrypoint lsm_bench ghcr.io/maneesh-bijjula/lsm-storage-engine:latest
+```
+
 Commands: `put <k> <v>`, `get <k>`, `del <k>`, `scan [start] [end]`, `snap`, `gets <id> <k>`, `dropsnap <id>`, `compact`, `stats`, `quit`.
 
 ## Test Coverage
