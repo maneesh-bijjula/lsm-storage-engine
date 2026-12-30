@@ -160,12 +160,21 @@ void SSTable::write_from_entries(
 
     out.write(footer.data(), static_cast<std::streamsize>(footer.size()));
     out.flush();
+    if (!out) {
+        out.close();
+        std::filesystem::remove(tmp_path);
+        throw std::runtime_error("SSTable flush failed: " + tmp_path.string());
+    }
     out.close();
 
     // POSIX crash durability: fsync temp file, atomic rename, then fsync parent directory.
     const int fd = ::open(tmp_path.c_str(), O_RDONLY);
     if (fd >= 0) {
-        (void)::fsync(fd);
+        if (::fsync(fd) != 0) {
+            ::close(fd);
+            std::filesystem::remove(tmp_path);
+            throw std::runtime_error("SSTable fsync failed: " + tmp_path.string());
+        }
         ::close(fd);
     }
     std::filesystem::rename(tmp_path, path);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(lsm_storage_engine VERSION 1.0.0 LANGUAGES CXX)
+project(lsm_storage_engine VERSION 3.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -52,3 +52,7 @@ add_test(NAME lsm_tests COMMAND lsm_tests)
 add_executable(lsm_crash_test tests/crash_test.cpp)
 target_link_libraries(lsm_crash_test PRIVATE lsm_core)
 add_test(NAME lsm_crash_test COMMAND lsm_crash_test)
+
+add_executable(lsm_model_check_test tests/model_check_test.cpp)
+target_link_libraries(lsm_model_check_test PRIVATE lsm_core)
+add_test(NAME lsm_model_check_test COMMAND lsm_model_check_test)
