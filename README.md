@@ -1,6 +1,8 @@
 # LSM Storage Engine
 
-A zero-dependency embedded **C++20** Log-Structured Merge-Tree key-value storage engine inspired by LevelDB and RocksDB. Implements a CRC32 Write-Ahead Log with WAL rotation, atomic `WriteBatch` commits, and crash recovery; an immutable MemTable with background flush and leveled compaction; MVCC point-in-time snapshots and a lazy streaming `DBIterator`; prefix-compressed Bloom-filtered SSTables with `pread()` and an LRU block cache; and a real `fork()` + `SIGKILL` crash-recovery harness.
+A zero-dependency embedded **C++20** Log-Structured Merge-Tree key-value storage engine inspired by LevelDB and RocksDB. Implements a CRC32 Write-Ahead Log with WAL rotation, atomic `WriteBatch` commits, and crash recovery; an immutable MemTable with background flush and leveled compaction; MVCC point-in-time snapshots and a lazy streaming `DBIterator`; prefix-compressed Bloom-filtered SSTables with `pread()` and an LRU block cache; a real `fork()` + `SIGKILL` crash-recovery harness; and a 5,000-op differential MVCC model-checking fuzz suite.
+
+![LSM Storage Engine benchmark dashboard showing Bloom filter 50.5x speedup, LRU block cache 45x speedup, prefix compaction savings, range scan throughput, and correctness test results](docs/screenshots/benchmarks.png)
 
 ## Architecture
 
@@ -31,17 +33,22 @@ Apple M3 (`arm64-apple-darwin27.2.0`), Apple Clang 21.0.0, C++20 `Release` (`50,
 
 | Workload | Result | Detail |
 | --- | ---: | --- |
-| Sequential writes (`50K` keys) | **`169,172 ops/s`** | `26.94 MB/s` (`295.6 ms`) |
-| Atomic `WriteBatch` (`100` ops/batch) | **`276,078 ops/s`** | `72.4 ms` total |
-| Compaction + prefix compression | **`41.95%` reclaimed** | `10.18 MB → 5.91 MB` in `38.4 ms` (`0.93×` of `6.37 MB` raw data) |
-| Missing-key reads — Bloom OFF | `113,531 ops/s` | `p50 = 10.83 µs` · `15,958` blocks read |
-| Missing-key reads — Bloom ON | **`5,675,168 ops/s`** | `p50 = 0.08 µs` · `141` blocks read (`99.1%` skipped, **50.0× faster**) |
-| Hot-key reads — Block Cache OFF | `91,648 ops/s` | `p50 = 10.75 µs` · `p99 = 13.96 µs` |
-| Hot-key reads — Block Cache ON | **`4,259,530 ops/s`** | `p50 = 0.21 µs` · `p99 = 0.29 µs` (`99.9%` hit rate, **46.5× faster**) |
-| Range scan (`50K` keys, lazy `DBIterator`) | **`10,359,117 keys/s`** | `4.83 ms` total (**9.5×** faster than v1) |
-| Streaming `DBIterator` (`LIMIT 100` of `40K`) | **`8.25 µs/query`** | Decodes only blocks needed |
+| Sequential writes (`50K` keys) | **`159,134 ops/s`** | `25.34 MB/s` (`314.2 ms`) |
+| Atomic `WriteBatch` (`100` ops/batch) | **`253,364 ops/s`** | `78.9 ms` total |
+| Compaction + prefix compression | **`41.95%` reclaimed** | `10.18 MB → 5.91 MB` in `40.3 ms` (`0.93×` of `6.37 MB` raw data) |
+| Missing-key reads — Bloom OFF | `111,896 ops/s` | `p50 = 10.88 µs` · `15,958` blocks read |
+| Missing-key reads — Bloom ON | **`5,652,579 ops/s`** | `p50 = 0.08 µs` · `141` blocks read (`99.1%` skipped, **50.5× faster**) |
+| Hot-key reads — Block Cache OFF | `87,767 ops/s` | `p50 = 10.83 µs` · `p99 = 18.79 µs` |
+| Hot-key reads — Block Cache ON | **`3,945,892 ops/s`** | `p50 = 0.21 µs` · `p99 = 0.33 µs` (**45.0× faster**) |
+| Range scan (`50K` keys, lazy `DBIterator`) | **`9,935,092 keys/s`** | `5.03 ms` total |
+| Streaming `DBIterator` (`LIMIT 100` of `10K`) | **`8.23 µs/query`** | Decodes only blocks needed |
 
-*Note on write tail latency:* With a small `256 KB` MemTable under unthrottled single-threaded writes, `p50` stays `2.96 µs` (`p99 = 6.17 µs`), though APFS `fsync` on the prior SSTable triggers occasional backpressure stalls (`max = 13.7 ms`) when `imm_memtable_` is still flushing. Larger production MemTables (`4–64 MB`) amortize those flushes.
+*Note on write tail latency:* With a small `256 KB` MemTable under unthrottled single-threaded writes, `p50` stays `3.17 µs` (`p99 = 17.12 µs`), though APFS `fsync` on the prior SSTable triggers occasional backpressure stalls (`max = 17.3 ms`) when `imm_memtable_` is still flushing. Larger production MemTables (`4–64 MB`) amortize those flushes.
+
+## Production Artifacts & Engineering Decisions
+
+- **Architecture Decision Records:** [docs/ARCHITECTURE_DECISIONS.md](docs/ARCHITECTURE_DECISIONS.md) (6 ADRs covering zero-dep C++20 design, strict lock ordering, `LSMTABL2` prefix compression + Bloom filters, MVCC snapshot pinning, atomic `kBatch` durability with overflow/fsync verification, and `fork()+SIGKILL` + differential model checking).
+- **CI Matrix & Tag Releases:** GitHub Actions verifies **Ubuntu Release**, **Ubuntu ASan+UBSan**, **Ubuntu TSan**, and **macOS Release** on `main`, PRs, and `v*` semver tags.
 
 ## Build, Test & CLI
 
@@ -73,8 +80,9 @@ Commands: `put <k> <v>`, `get <k>`, `del <k>`, `scan [start] [end]`, `snap`, `ge
 
 ## Test Coverage
 
-`tests/lsm_tests.cpp` (10 tests using always-on `CHECK` assertions in both Debug and Release) + `tests/crash_test.cpp`:
-- **Real `fork()` + `SIGKILL` (`kill -9`) crash test:** kills a child process mid-flight during concurrent `WriteBatch` transactions and async flushes, reopens the DB, and verifies 100/100 checkpointed keys, **840+ intact atomic batches** (zero half-applied transactions), and healthy post-recovery writes.
+`tests/lsm_tests.cpp` (10 tests using always-on `CHECK` assertions in both Debug and Release) + `tests/crash_test.cpp` + `tests/model_check_test.cpp`:
+- **Differential MVCC model-checking fuzz test (`tests/model_check_test.cpp`):** executes **5,000 randomized operations** (`put`, `del`, multi-key `WriteBatch`, `Snapshot`, `get`, `compact_all`, close + reopen, and full `DBIterator` scans) against an in-memory `std::map` oracle, plus a crafted valid-CRC `kBatch` (`count = 0xFFFFFFFF`) replay test verifying zero OOM/crash.
+- **Real `fork()` + `SIGKILL` (`kill -9`) crash test:** kills a child process mid-flight during concurrent `WriteBatch` transactions and async flushes, reopens the DB, and verifies 100/100 checkpointed keys, **696+ intact atomic batches** (zero half-applied transactions), and healthy post-recovery writes.
 - MVCC SkipList ordering, Bloom filter FPR (`0.72%`), LRU BlockCache eviction, WAL torn-tail repair, torn `WriteBatch` rejection, `Snapshot` survival across flush/compaction, corrupted SSTable rejection, concurrent reader/writer/snapshot stress test, and lazy streaming `DBIterator` + async background flush.
 
 ## License

@@ -158,6 +158,11 @@ WalReplayStats WriteAheadLog::replay(const std::filesystem::path& path, const Re
             const uint32_t count = coding::decode_u32(payload + 9);
             const char* p = payload + 13;
             const char* end = payload + payload_len;
+            // Guard reserve() against crafted/corrupt batch counts before decoding.
+            if (static_cast<uint64_t>(count) > static_cast<uint64_t>(end - p) / 9ULL) {
+                stats.corrupted_tail_bytes = buf.size() - offset;
+                break;
+            }
             // Validate the entire batch before applying any entry (strict atomicity).
             struct Decoded {
                 WalOp op;

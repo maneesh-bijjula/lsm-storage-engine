@@ -221,11 +221,20 @@ void LSMDB::save_manifest_locked() const {
         }
     }
     out.flush();
+    if (!out) {
+        out.close();
+        std::filesystem::remove(tmp);
+        throw std::runtime_error("MANIFEST flush failed");
+    }
     out.close();
 
     const int fd = ::open(tmp.c_str(), O_RDONLY);
     if (fd >= 0) {
-        (void)::fsync(fd);
+        if (::fsync(fd) != 0) {
+            ::close(fd);
+            std::filesystem::remove(tmp);
+            throw std::runtime_error("MANIFEST fsync failed");
+        }
         ::close(fd);
     }
     std::filesystem::rename(tmp, mpath);
